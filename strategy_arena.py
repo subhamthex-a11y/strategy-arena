@@ -2,6 +2,7 @@ import os
 import sys
 import csv
 import time
+import argparse
 import datetime
 import requests
 import pandas as pd
@@ -25,9 +26,9 @@ RR_RATIO = 3.0              # Strict 1:3 Risk-to-Reward
 REFRESH_SECONDS = 60        # Live mode refresh interval
 CSV_FILE = "trades_log.csv"
 
-# Optional: Telegram Alerts (Apna token aur chat_id yahan daalein)
-TELEGRAM_BOT_TOKEN = ""     # e.g., "123456:ABC-DEF..."
-TELEGRAM_CHAT_ID = ""       # e.g., "987654321"
+# Optional: Telegram Alerts
+TELEGRAM_BOT_TOKEN = ""
+TELEGRAM_CHAT_ID = ""
 # =======================================================
 
 def send_telegram(message):
@@ -39,30 +40,33 @@ def send_telegram(message):
     except Exception:
         pass
 
-def init_csv():
-    if not os.path.exists(CSV_FILE):
+def init_csv(overwrite=False):
+    if overwrite or not os.path.exists(CSV_FILE):
         with open(CSV_FILE, mode="w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow([
-                "Timestamp", "Mode", "Strategy", "Symbol", "Side",
+                "Timestamp", "Mode", "Timeframe", "Strategy", "Symbol", "Side",
                 "Entry", "Exit", "Outcome", "Gross_PnL", "Brokerage", "Net_PnL"
             ])
 
-def log_trade_csv(mode, strat, symbol, side, entry, exit_p, outcome, gross, brok, net, ts=None):
+def log_trade_csv(mode, timeframe, strat, symbol, side, entry, exit_p, outcome, gross, brok, net, ts=None):
     if ts is None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open(CSV_FILE, mode="a", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
-            ts, mode, strat, symbol, side,
+            ts, mode, timeframe, strat, symbol, side,
             round(entry, 2), round(exit_p, 2), outcome,
             round(gross, 2), round(brok, 2), round(net, 2)
         ])
 
 class StrategyEngine:
-    def __init__(self, mode="LIVE"):
+    def __init__(self, mode="LIVE", timeframe="1m", period="5d", capital=100000.0):
         self.mode = mode
-        init_csv()
+        self.timeframe = timeframe
+        self.period = period
+        self.capital = capital
+        init_csv(overwrite=(mode == "BACKTEST"))
         self.stats = {
             s: {
                 "trades": 0,
@@ -79,9 +83,11 @@ class StrategyEngine:
             for s in STRATEGIES
         }
 
-    def fetch_data(self, ticker, period="1d"):
+    def fetch_data(self, ticker, period=None, interval=None):
+        p = period or self.period
+        iv = interval or self.timeframe
         try:
-            df = yf.download(ticker, period=period, interval="1m", progress=False)
+            df = yf.download(ticker, period=p, interval=iv, progress=False)
             if df.empty or len(df) < 25:
                 return None
             if isinstance(df.columns, pd.MultiIndex):
@@ -174,7 +180,7 @@ class StrategyEngine:
             "slippage": slip,
         }
         if self.mode == "LIVE":
-            send_telegram(f"🟢 ENTRY [{strat}]\n{side} {symbol} @ {entry:.2f}\nSL: {sl:.2f} | Target: {target:.2f}")
+            send_telegram(f"🟢 ENTRY [{strat} | {self.timeframe}]\n{side} {symbol} @ {entry:.2f}\nSL: {sl:.2f} | Target: {target:.2f}")
 
     def manage_trade(self, strat, current_price, ts=None):
         pos = self.stats[strat]["active_pos"]
@@ -227,7 +233,10 @@ class StrategyEngine:
             st["brokerage"] += BROKERAGE_PER_TRADE
             st["net_pnl"] = st["gross_pnl"] - st["brokerage"]
 
-            log_trade_csv(self.mode, strat, pos["symbol"], side, pos["entry"], exit_price, outcome, gross, BROKERAGE_PER_TRADE, net, ts)
+            log_trade_csv(
+                self.mode, self.timeframe, strat, pos["symbol"], side,
+                pos["entry"], exit_price, outcome, gross, BROKERAGE_PER_TRADE, net, ts
+            )
             if self.mode == "LIVE":
                 send_telegram(f"🔴 EXIT [{strat}] - {outcome}\n{side} {pos['symbol']}\nNet P&L: ₹{net:.0f}")
             st["active_pos"] = None
@@ -237,6 +246,7 @@ class StrategyEngine:
         for s in STRATEGIES:
             st = self.stats[s]
             pos = st["active_pos"]
+            roi = (st["net_pnl"] / self.capital * 100) if self.capital > 0 else 0.0
             status = f"{pos['side']} {pos['symbol']} @ {pos['entry']:.1f}" if pos else "WAITING"
             rows.append([
                 s,
@@ -245,24 +255,25 @@ class StrategyEngine:
                 f"₹{st['gross_pnl']:.0f}",
                 f"₹{st['brokerage']:.0f}",
                 f"₹{st['net_pnl']:.0f}",
+                f"{roi:.2f}%",
                 status,
             ])
 
         if self.mode == "LIVE":
             print("\033[H\033[J", end="")
-        print(f"=== STRATEGY ARENA ({self.mode}) | {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===")
+        print(f"=== STRATEGY ARENA ({self.mode} | TF: {self.timeframe} | Capital: ₹{self.capital:,.0f}) ===")
         print(f"Rules: 1:3 R:R | C2C Trail at 1:1 | Brokerage: ₹{BROKERAGE_PER_TRADE}/trade | Log: {CSV_FILE}\n")
         print(tabulate(
             rows,
-            headers=["Strategy", "Trades", "W/L/BE", "Gross P&L", "Brokerage", "Net P&L", "Status"],
+            headers=["Strategy", "Trades", "W/L/BE", "Gross P&L", "Brokerage", "Net P&L", "ROI %", "Status"],
             tablefmt="fancy_grid",
         ))
 
     def run_backtest(self):
-        print("Fetching last 5 trading days of 1m data for Backtest...")
+        print(f"Fetching {self.period} of {self.timeframe} data for Backtest...")
         for sym, cfg in INDICES.items():
             print(f" -> Testing {sym}...")
-            df = self.fetch_data(cfg["ticker"], period="5d")
+            df = self.fetch_data(cfg["ticker"], period=self.period, interval=self.timeframe)
             if df is None:
                 continue
             df = self.calculate_indicators(df)
@@ -284,14 +295,14 @@ class StrategyEngine:
                         if sig:
                             self.open_trade(s, sym, sig, ltp)
         self.print_dashboard()
-        print(f"\nBacktest complete! Saare trades '{CSV_FILE}' mein save ho gaye hain.")
+        print(f"\nBacktest complete! Saved to '{CSV_FILE}'.")
 
     def run_live(self):
-        print("Starting Strategy Arena LIVE Mode...")
+        print(f"Starting Strategy Arena LIVE Mode ({self.timeframe})...")
         while True:
             today = datetime.date.today()
             for sym, cfg in INDICES.items():
-                df = self.fetch_data(cfg["ticker"], period="1d")
+                df = self.fetch_data(cfg["ticker"], period="1d", interval=self.timeframe)
                 if df is None:
                     continue
                 df = self.calculate_indicators(df)
@@ -314,9 +325,16 @@ class StrategyEngine:
             time.sleep(REFRESH_SECONDS)
 
 if __name__ == "__main__":
-    if "--backtest" in sys.argv:
-        engine = StrategyEngine(mode="BACKTEST")
+    parser = argparse.ArgumentParser(description="Strategy Arena Simulator")
+    parser.add_argument("--backtest", action="store_true", help="Run backtest mode")
+    parser.add_argument("--timeframe", type=str, default="1m", help="Candle timeframe (1m, 5m, 15m, 30m, 1h)")
+    parser.add_argument("--period", type=str, default="5d", help="Backtest period (1d, 5d, 1mo, 3mo)")
+    parser.add_argument("--capital", type=float, default=100000.0, help="Starting capital in INR")
+    args = parser.parse_args()
+
+    mode = "BACKTEST" if args.backtest else "LIVE"
+    engine = StrategyEngine(mode=mode, timeframe=args.timeframe, period=args.period, capital=args.capital)
+    if args.backtest:
         engine.run_backtest()
     else:
-        engine = StrategyEngine(mode="LIVE")
         engine.run_live()
