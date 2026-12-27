@@ -1,4 +1,5 @@
 import os
+import sys
 import subprocess
 import pandas as pd
 import streamlit as st
@@ -22,7 +23,7 @@ with st.sidebar:
     if st.button("🔄 Run 5-Day Backtest", use_container_width=True, type="primary"):
         with st.spinner("5 trading din ka 1m data fetch & backtest chal raha hai..."):
             result = subprocess.run(
-                ["python3", "strategy_arena.py", "--backtest"],
+                [sys.executable, "strategy_arena.py", "--backtest"],
                 capture_output=True,
                 text=True,
             )
