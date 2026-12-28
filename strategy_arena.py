@@ -1,9 +1,10 @@
 import os
+import sys
 import pandas as pd
 import numpy as np
 import yfinance as yf
 import requests
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # --- SECRETS FROM GITHUB ACTIONS ---
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
@@ -11,6 +12,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 LOG_FILE = "trades_log.csv"
+IST = timezone(timedelta(hours=5, minutes=30))
+MODE = sys.argv[1] if len(sys.argv) > 1 else "live"  # "live" or "summary"
+
 INDEX_MAP = {
     "NIFTY": "^NSEI",
     "BANKNIFTY": "^NSEBANK",
@@ -20,7 +24,7 @@ INDEX_MAP = {
 
 def send_telegram_alert(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("ERROR: TELEGRAM_TOKEN or TELEGRAM_CHAT_ID missing in environment!")
+        print("ERROR: TELEGRAM_TOKEN or TELEGRAM_CHAT_ID missing!")
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
@@ -30,8 +34,6 @@ def send_telegram_alert(message):
             timeout=15
         )
         print(f"Telegram status: {resp.status_code}")
-        if resp.status_code != 200:
-            print(f"Telegram response: {resp.text[:200]}")
         return resp.status_code == 200
     except Exception as e:
         print(f"Telegram Exception: {e}")
@@ -40,7 +42,7 @@ def send_telegram_alert(message):
 def ai_filter_setup(strategy, symbol, side, entry, sl, target):
     if not GEMINI_API_KEY:
         return True, "AI key missing - auto approved"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
     prompt = (
         f"Evaluate this Indian intraday setup (1:3 RR, 1:1 C2C trail, ₹40 brokerage).\n"
         f"Reply in EXACT format:\nDECISION: APPROVE or REJECT\nREASON: One short line in Hinglish.\n"
@@ -53,6 +55,8 @@ def ai_filter_setup(strategy, symbol, side, entry, sl, target):
             approved = "DECISION: APPROVE" in txt.upper()
             reason = txt.split("REASON:")[-1].strip() if "REASON:" in txt else txt
             return approved, reason
+        else:
+            print(f"Gemini HTTP {r.status_code}: {r.text[:150]}")
     except Exception as e:
         print(f"AI Filter Error: {e}")
     return True, "AI fallback - approved"
@@ -63,23 +67,6 @@ def compute_rsi(series, period=14):
     loss = (-delta.clip(upper=0)).rolling(period).mean()
     rs = gain / loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
-
-def compute_supertrend(df, period=10, multiplier=3.0):
-    high, low, close = df["High"], df["Low"], df["Close"]
-    tr = pd.concat([high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(period).mean()
-    hl2 = (high + low) / 2
-    upper = hl2 + (multiplier * atr)
-    lower = hl2 - (multiplier * atr)
-    trend = np.ones(len(df), dtype=int)
-    for i in range(1, len(df)):
-        if close.iloc[i] > upper.iloc[i - 1]:
-            trend[i] = 1
-        elif close.iloc[i] < lower.iloc[i - 1]:
-            trend[i] = -1
-        else:
-            trend[i] = trend[i - 1]
-    return pd.Series(trend, index=df.index)
 
 def run_arena(period="5d", interval="5m", rr=3.0, brokerage=40):
     all_trades = []
@@ -98,13 +85,18 @@ def run_arena(period="5d", interval="5m", rr=3.0, brokerage=40):
         data["EMA9"] = data["Close"].ewm(span=9, adjust=False).mean()
         data["EMA21"] = data["Close"].ewm(span=21, adjust=False).mean()
         data["RSI"] = compute_rsi(data["Close"], 14)
-        data["ST"] = compute_supertrend(data, 10, 3.0)
 
         tp = (data["High"] + data["Low"] + data["Close"]) / 3
         vol = data["Volume"].replace(0, 1)
         data["VWAP"] = (tp * vol).groupby(data["DateOnly"]).cumsum() / vol.groupby(data["DateOnly"]).cumsum()
         orb_high = data.groupby("DateOnly")["High"].transform(lambda x: x.iloc[:3].max())
         orb_low = data.groupby("DateOnly")["Low"].transform(lambda x: x.iloc[:3].min())
+
+        # Liquidity Sweep: 12-candle swing high/low sweep + close rejection
+        prev_swing_high = data["High"].rolling(12).max().shift(1)
+        prev_swing_low = data["Low"].rolling(12).min().shift(1)
+        liq_buy = (data["Low"] < prev_swing_low) & (data["Close"] > prev_swing_low)
+        liq_sell = (data["High"] > prev_swing_high) & (data["Close"] < prev_swing_high)
 
         signals = {
             "EMA_9_21": np.where((data["EMA9"] > data["EMA21"]) & (data["EMA9"].shift(1) <= data["EMA21"].shift(1)), "BUY",
@@ -115,8 +107,7 @@ def run_arena(period="5d", interval="5m", rr=3.0, brokerage=40):
                        np.where((data["Close"] < orb_low) & (data["Close"].shift(1) >= orb_low), "SELL", None)),
             "RSI_Reversal": np.where((data["RSI"] > 30) & (data["RSI"].shift(1) <= 30), "BUY",
                             np.where((data["RSI"] < 70) & (data["RSI"].shift(1) >= 70), "SELL", None)),
-            "SuperTrend": np.where((data["ST"] == 1) & (data["ST"].shift(1) == -1), "BUY",
-                          np.where((data["ST"] == -1) & (data["ST"].shift(1) == 1), "SELL", None)),
+            "Liquidity_Sweep": np.where(liq_buy, "BUY", np.where(liq_sell, "SELL", None)),
         }
 
         for strat_name, sig_arr in signals.items():
@@ -171,12 +162,17 @@ def run_arena(period="5d", interval="5m", rr=3.0, brokerage=40):
                         in_trade = False
 
     df = pd.DataFrame(all_trades)
-    if not df.empty:
-        df = df.sort_values("entry_time")
-        df.to_csv(LOG_FILE, index=False)
-        print(f"Saved {len(df)} trades to {LOG_FILE}")
+    if df.empty:
+        print("No trades generated.")
+        return
 
-        # Latest trade ko AI se filter karke Telegram alert bhejein
+    df = df.sort_values("entry_time")
+    df.to_csv(LOG_FILE, index=False)
+    print(f"Saved {len(df)} trades to {LOG_FILE}")
+
+    if MODE == "summary":
+        send_daily_summary(df)
+    else:
         last = df.iloc[-1]
         approved, reason = ai_filter_setup(
             last["strategy"], last["symbol"], last["side"],
@@ -193,9 +189,42 @@ def run_arena(period="5d", interval="5m", rr=3.0, brokerage=40):
             f"<b>AI Note:</b> {reason}"
         )
         send_telegram_alert(msg)
-    else:
-        print("No trades generated.")
-        send_telegram_alert(f"<b>Strategy Arena Update</b>\nRun completed at {datetime.now().strftime('%H:%M')} — No new trades found.")
+
+def send_daily_summary(df):
+    today_date = pd.to_datetime(df["entry_time"]).dt.date.max()
+    day_df = df[pd.to_datetime(df["entry_time"]).dt.date == today_date].copy()
+    if day_df.empty:
+        send_telegram_alert(f"<b>Strategy Arena Daily Summary ({today_date})</b>\nAaj koi trade trigger nahi hua.")
+        return
+
+    lines = [
+        f"<b>📊 Strategy Arena — Daily Summary ({today_date})</b>",
+        f"<b>Total Trades:</b> {len(day_df)} | <b>Gross P&amp;L:</b> ₹{day_df['gross_pnl'].sum():,.2f}",
+        f"<b>Total Net P&amp;L (after ₹40 brok):</b> ₹{day_df['net_pnl'].sum():,.2f}",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+
+    summary = day_df.groupby("strategy").agg(
+        trades=("net_pnl", "count"),
+        wins=("net_pnl", lambda x: (x > 0).sum()),
+        net_pnl=("net_pnl", "sum")
+    ).sort_values("net_pnl", ascending=False)
+
+    for strat, row in summary.iterrows():
+        win_rate = (row["wins"] / row["trades"]) * 100
+        icon = "🟢" if row["net_pnl"] > 0 else "🔴"
+        lines.append(
+            f"{icon} <b>{strat}</b>\n"
+            f"   Trades: {int(row['trades'])} | Win Rate: {win_rate:.0f}% | Net: <b>₹{row['net_pnl']:,.2f}</b>"
+        )
+
+    best = summary.index[0]
+    worst = summary.index[-1]
+    lines.append("━━━━━━━━━━━━━━━━━━")
+    lines.append(f"🏆 <b>Best:</b> {best} (₹{summary.loc[best, 'net_pnl']:,.2f})")
+    lines.append(f"⚠️ <b>Worst:</b> {worst} (₹{summary.loc[worst, 'net_pnl']:,.2f})")
+
+    send_telegram_alert("\n".join(lines))
 
 if __name__ == "__main__":
     run_arena()
