@@ -1,6 +1,5 @@
-yfinance
-pandas
-numpy
-tabulate
-requests
 streamlit
+pandas
+yfinance
+requests
+plotly
